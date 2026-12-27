@@ -20,7 +20,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,6 +48,7 @@ import io.etcd.jetcd.watch.WatchResponse;
 
 import static io.etcd.jetcd.impl.TestUtil.bytesOf;
 import static io.etcd.jetcd.impl.TestUtil.randomByteSequence;
+import static io.etcd.jetcd.impl.TestUtil.watchAndAwaitCreation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
@@ -301,27 +301,6 @@ public class WatchTest {
             assertThat(ref.get()).isNotNull();
             assertThat(ref.get().getKey()).isEqualTo(key);
             assertThat(ref.get().getValue()).isEqualTo(value);
-        }
-    }
-
-    // A watch without a starting revision can miss a write sent before etcd creates the stream.
-    private static Watcher watchAndAwaitCreation(Watch watch, ByteSequence key, Consumer<WatchResponse> listener)
-        throws InterruptedException {
-        CountDownLatch created = new CountDownLatch(1);
-        WatchOption options = WatchOption.builder().withCreateNotify(true).build();
-        Watcher watcher = watch.watch(key, options, response -> {
-            if (response.isCreatedNotify()) {
-                created.countDown();
-            } else {
-                listener.accept(response);
-            }
-        });
-        try {
-            assertThat(created.await(5, TimeUnit.SECONDS)).as("watch creation").isTrue();
-            return watcher;
-        } catch (InterruptedException | AssertionError e) {
-            watcher.close();
-            throw e;
         }
     }
 

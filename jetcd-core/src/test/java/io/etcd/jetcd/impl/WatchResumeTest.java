@@ -33,6 +33,7 @@ import io.etcd.jetcd.test.EtcdClusterExtension;
 import io.etcd.jetcd.watch.WatchEvent.EventType;
 import io.etcd.jetcd.watch.WatchResponse;
 
+import static io.etcd.jetcd.impl.TestUtil.watchAndAwaitCreation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -55,16 +56,20 @@ public class WatchResumeTest {
             final ByteSequence value = TestUtil.randomByteSequence();
             final AtomicReference<WatchResponse> ref = new AtomicReference<>();
 
-            try (Watcher watcher = watchClient.watch(key, ref::set)) {
+            // Establish the initial revision, but let the put race with reconnection after restart.
+            try (Watcher watcher = watchAndAwaitCreation(watchClient, key, ref::set)) {
                 cluster.restart(delaySec, TimeUnit.SECONDS);
 
-                kvClient.put(key, value).get();
+                long revision = kvClient.put(key, value).get().getHeader().getRevision();
 
                 await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(ref.get()).isNotNull());
 
                 assertThat(ref.get().getEvents().size()).isEqualTo(1);
-                assertThat(ref.get().getEvents().get(0).getEventType()).isEqualTo(EventType.PUT);
-                assertThat(ref.get().getEvents().get(0).getKeyValue().getKey()).isEqualTo(key);
+                var event = ref.get().getEvents().get(0);
+                assertThat(event.getEventType()).isEqualTo(EventType.PUT);
+                assertThat(event.getKeyValue().getKey()).isEqualTo(key);
+                assertThat(event.getKeyValue().getValue()).isEqualTo(value);
+                assertThat(event.getKeyValue().getModRevision()).isEqualTo(revision);
             }
         }
     }

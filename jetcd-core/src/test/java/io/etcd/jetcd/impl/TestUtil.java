@@ -20,15 +20,23 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import io.etcd.jetcd.ByteSequence;
 import io.etcd.jetcd.Client;
 import io.etcd.jetcd.ClientBuilder;
+import io.etcd.jetcd.Watch;
+import io.etcd.jetcd.Watch.Watcher;
 import io.etcd.jetcd.launcher.EtcdCluster;
+import io.etcd.jetcd.options.WatchOption;
 import io.etcd.jetcd.test.EtcdClusterExtension;
 import io.etcd.jetcd.watch.WatchResponse;
 
 import com.google.protobuf.ByteString;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestUtil {
 
@@ -83,6 +91,27 @@ public class TestUtil {
 
     public static void noOpWatchResponseConsumer(WatchResponse response) {
         // no-op
+    }
+
+    // A watch without a starting revision can miss a write sent before etcd creates the stream.
+    static Watcher watchAndAwaitCreation(Watch watch, ByteSequence key, Consumer<WatchResponse> listener)
+        throws InterruptedException {
+        CountDownLatch created = new CountDownLatch(1);
+        WatchOption options = WatchOption.builder().withCreateNotify(true).build();
+        Watcher watcher = watch.watch(key, options, response -> {
+            if (response.isCreatedNotify()) {
+                created.countDown();
+            } else {
+                listener.accept(response);
+            }
+        });
+        try {
+            assertThat(created.await(5, TimeUnit.SECONDS)).as("watch creation").isTrue();
+            return watcher;
+        } catch (InterruptedException | AssertionError e) {
+            watcher.close();
+            throw e;
+        }
     }
 
     public static ClientBuilder client(EtcdClusterExtension extension) {
