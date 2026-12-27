@@ -73,6 +73,11 @@ public interface Lease extends CloseableClient {
      * the stream while a renewal is in flight, that renewal fails with {@code UNAVAILABLE} and the next
      * call opens a new stream.
      *
+     * <p>
+     * Cancelling the returned future or completing it with a timeout skips a queued renewal and stops
+     * retries. A request already sent can still renew the lease. A timed {@code get} only limits the wait.
+     * Closing the lease client fails outstanding calls, including those waiting for a retry.
+     *
      * @param  leaseId id of lease to keep alive once
      * @return         The keep alive response
      */

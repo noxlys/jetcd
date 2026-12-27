@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -71,6 +72,7 @@ final class LeaseImpl extends Impl implements Lease {
     private final KeepAlive keepAlive;
     private final KeepAliveOnceStream keepAliveOnce;
     private final DeadLine deadLine;
+    private final Set<CompletableFuture<LeaseKeepAliveResponse>> renewals = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     LeaseImpl(ClientConnectionManager connectionManager) {
@@ -154,13 +156,33 @@ final class LeaseImpl extends Impl implements Lease {
 
     @Override
     public CompletableFuture<LeaseKeepAliveResponse> keepAliveOnce(long leaseId) {
+        var executor = Failsafe
+            .with(this.<LeaseKeepAliveResponse> retryPolicy(Errors::isRetryableForSafeRedoOp))
+            .with(connectionManager().getExecutorService());
+        // Register before reading closed so close() sees the call even before its first
+        // attempt or between retries. A close callback must not wait for the client lock.
+        var result = new CompletableFuture<LeaseKeepAliveResponse>();
+        renewals.add(result);
         if (closed) {
+            renewals.remove(result);
             return CompletableFuture.failedFuture(newClosedLeaseClientException());
         }
-        return Failsafe
-            .with(this.<LeaseKeepAliveResponse> retryPolicy(Errors::isRetryableForSafeRedoOp))
-            .with(connectionManager().getExecutorService())
-            .getStageAsync(() -> keepAliveOnce.keepAlive(leaseId));
+
+        var execution = executor.getStageAsync(() -> keepAliveOnce.keepAlive(leaseId, result));
+        var unused = result.whenComplete((response, error) -> {
+            renewals.remove(result);
+            if (!execution.isDone()) {
+                execution.cancel(false);
+            }
+        });
+        var unusedCompletion = execution.whenComplete((response, error) -> {
+            if (error == null) {
+                result.complete(response);
+            } else {
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
     }
 
     @Override
@@ -176,6 +198,7 @@ final class LeaseImpl extends Impl implements Lease {
 
         final Throwable errResp = newClosedLeaseClientException();
 
+        renewals.forEach(call -> call.completeExceptionally(errResp));
         this.keepAlives.values().forEach(v -> v.onError(errResp));
         this.keepAlives.clear();
     }
@@ -315,13 +338,13 @@ final class LeaseImpl extends Impl implements Lease {
         private boolean writing;
         private boolean closed;
 
-        CompletableFuture<LeaseKeepAliveResponse> keepAlive(long leaseId) {
-            final PendingKeepAlive renewal = new PendingKeepAlive(leaseId);
+        CompletableFuture<LeaseKeepAliveResponse> keepAlive(long leaseId, CompletableFuture<LeaseKeepAliveResponse> result) {
+            final PendingKeepAlive renewal = new PendingKeepAlive(leaseId, result);
             final WriteStream<LeaseKeepAliveRequest> stream;
             final long current;
 
             synchronized (lock) {
-                if (closed) {
+                if (closed || result.isDone()) {
                     return CompletableFuture.failedFuture(newClosedLeaseClientException());
                 }
                 outgoing.add(renewal);
@@ -330,7 +353,7 @@ final class LeaseImpl extends Impl implements Lease {
                     started = true;
                     generation++;
                 } else if (stream == null || writing) {
-                    return renewal.future;
+                    return renewal.reply;
                 } else {
                     writing = true;
                 }
@@ -342,7 +365,7 @@ final class LeaseImpl extends Impl implements Lease {
             } else {
                 flush(stream, current);
             }
-            return renewal.future;
+            return renewal.reply;
         }
 
         private void openStream(long current) {
@@ -390,7 +413,7 @@ final class LeaseImpl extends Impl implements Lease {
                         writing = false;
                         return;
                     }
-                    if (renewal.future.isCancelled()) {
+                    if (renewal.result.isDone()) {
                         continue;
                     }
                     // Once sent, even a cancelled renewal must consume its own reply.
@@ -433,9 +456,9 @@ final class LeaseImpl extends Impl implements Lease {
             }
 
             if (response.getTTL() > 0) {
-                renewal.future.complete(new LeaseKeepAliveResponse(response));
+                renewal.reply.complete(new LeaseKeepAliveResponse(response));
             } else {
-                renewal.future.completeExceptionally(
+                renewal.reply.completeExceptionally(
                     newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found"));
             }
         }
@@ -460,7 +483,7 @@ final class LeaseImpl extends Impl implements Lease {
                 failed = drainPending();
             }
 
-            failed.forEach(renewal -> renewal.future.completeExceptionally(cause));
+            failed.forEach(renewal -> renewal.reply.completeExceptionally(cause));
         }
 
         void close() {
@@ -483,7 +506,7 @@ final class LeaseImpl extends Impl implements Lease {
             }
 
             final Throwable cause = newClosedLeaseClientException();
-            failed.forEach(renewal -> renewal.future.completeExceptionally(cause));
+            failed.forEach(renewal -> renewal.reply.completeExceptionally(cause));
         }
 
         private List<PendingKeepAlive> drainPending() {
@@ -497,11 +520,13 @@ final class LeaseImpl extends Impl implements Lease {
 
     private static final class PendingKeepAlive {
         private final long leaseId;
-        private final CompletableFuture<LeaseKeepAliveResponse> future;
+        private final CompletableFuture<LeaseKeepAliveResponse> result;
+        private final CompletableFuture<LeaseKeepAliveResponse> reply;
 
-        PendingKeepAlive(long leaseId) {
+        PendingKeepAlive(long leaseId, CompletableFuture<LeaseKeepAliveResponse> result) {
             this.leaseId = leaseId;
-            this.future = new CompletableFuture<>();
+            this.result = result;
+            this.reply = new CompletableFuture<>();
         }
     }
 

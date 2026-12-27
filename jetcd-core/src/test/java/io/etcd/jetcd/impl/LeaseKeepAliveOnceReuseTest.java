@@ -21,7 +21,9 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -147,6 +149,8 @@ public class LeaseKeepAliveOnceReuseTest {
             assertThat(writing.await(5, TimeUnit.SECONDS)).isTrue();
             var cancelled = client.keepAliveOnce(SECOND_LEASE_ID);
             assertThat(cancelled.cancel(false)).isTrue();
+            var timedOut = client.keepAliveOnce(SECOND_LEASE_ID).orTimeout(0, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> timedOut.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TimeoutException.class);
             var second = client.keepAliveOnce(SECOND_LEASE_ID);
             release.countDown();
             assertThat(first.get(5, TimeUnit.SECONDS).getID()).isEqualTo(FIRST_LEASE_ID);
@@ -154,6 +158,51 @@ public class LeaseKeepAliveOnceReuseTest {
             assertThat(leaseService.requests()).containsExactly(FIRST_LEASE_ID, SECOND_LEASE_ID);
         } finally {
             release.countDown();
+            connection.close();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closeFailsRenewalBeforeExecutorCanStartIt() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var connection = new ClientConnectionManager(Client.builder().executorService(executor), grpcServer.getChannel());
+        try (Lease client = new LeaseImpl(connection)) {
+            // The only executor thread is still in this task when close returns.
+            executor.submit(() -> {
+                var pending = client.keepAliveOnce(FIRST_LEASE_ID);
+                client.close();
+                assertThat(pending).isCompletedExceptionally();
+                assertThatThrownBy(pending::join).hasCauseInstanceOf(ClosedClientException.class);
+            }).get(5, TimeUnit.SECONDS);
+            assertThat(leaseService.streamsOpened()).isZero();
+        } finally {
+            connection.close();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void closeFailsRenewalDuringRetryBackoff() throws Exception {
+        leaseService.failFirstStreamWith(Status.UNAVAILABLE);
+        var executor = MoreExecutors.newDirectExecutorService();
+        var connection = new ClientConnectionManager(
+            Client.builder().executorService(executor).retryDelay(30000).retryMaxDelay(60000), grpcServer.getChannel());
+        try (Lease client = new LeaseImpl(connection)) {
+            var pending = client.keepAliveOnce(FIRST_LEASE_ID);
+            await().atMost(5, TimeUnit.SECONDS).until(leaseService::firstStreamEnded);
+            assertThat(pending).isNotDone();
+            var callback = pending.handle((response, failure) -> {
+                // close() is still on this thread. A new call on another thread must fail without waiting for it.
+                var next = CompletableFuture.completedFuture(SECOND_LEASE_ID).thenComposeAsync(client::keepAliveOnce);
+                assertThatThrownBy(() -> next.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(ClosedClientException.class);
+                return failure;
+            });
+            client.close();
+            assertThat(pending).isCompletedExceptionally();
+            assertThat(callback.get(5, TimeUnit.SECONDS)).isInstanceOf(ClosedClientException.class);
+            assertThat(leaseService.requests()).containsExactly(FIRST_LEASE_ID);
+        } finally {
             connection.close();
             executor.shutdownNow();
         }
