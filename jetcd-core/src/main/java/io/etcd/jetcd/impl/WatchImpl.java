@@ -16,6 +16,7 @@
 
 package io.etcd.jetcd.impl;
 
+import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -352,6 +353,10 @@ final class WatchImpl extends Impl implements Watch {
         }
 
         private boolean shouldReschedule(final Status status) {
+            // A channel can close while gRPC is opening the replacement stream.
+            if (status.getCode() == Status.Code.UNKNOWN && status.getCause() instanceof ClosedChannelException) {
+                return true;
+            }
             return !Errors.isHaltError(status) && !Errors.isNoLeaderError(status);
         }
 

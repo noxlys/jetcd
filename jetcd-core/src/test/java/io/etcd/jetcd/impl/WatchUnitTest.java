@@ -17,6 +17,7 @@
 package io.etcd.jetcd.impl;
 
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -46,6 +47,7 @@ import io.etcd.jetcd.KeyValue;
 import io.etcd.jetcd.Watch;
 import io.etcd.jetcd.api.Event;
 import io.etcd.jetcd.api.Event.EventType;
+import io.etcd.jetcd.api.ResponseHeader;
 import io.etcd.jetcd.api.VertxWatchGrpc.WatchVertxStub;
 import io.etcd.jetcd.api.WatchGrpc.WatchImplBase;
 import io.etcd.jetcd.api.WatchRequest;
@@ -57,6 +59,7 @@ import io.etcd.jetcd.support.Errors;
 import io.etcd.jetcd.test.GrpcServerExtension;
 import io.etcd.jetcd.watch.WatchEvent;
 import io.grpc.Status;
+import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.stub.StreamObserver;
 import io.vertx.core.Handler;
 
@@ -318,6 +321,46 @@ public class WatchUnitTest {
 
             assertThat(ref.get()).isNotNull();
             assertEqualOnWatchResponses(ref.get(), new io.etcd.jetcd.watch.WatchResponse(deleteResponse));
+        }
+    }
+
+    @Test
+    public void closedChannelDuringReconnectResumesTheWatch() {
+        // Preserve the local transport cause that a normal server status would not carry.
+        var channel = InProcessChannelBuilder.forName(grpcServerRule.getServerName())
+            .directExecutor().propagateCauseWithStatus(true).build();
+        var connection = new ClientConnectionManager(Client.builder(), channel);
+        var received = new AtomicReference<io.etcd.jetcd.watch.WatchResponse>();
+        try (Watch client = new WatchImpl(connection);
+            Watch.Watcher watcher = client.watch(KEY, Watch.listener(received::set))) {
+            var first = responseObserverRef.get();
+            first.onNext(createWatchResponse(1).toBuilder().setHeader(ResponseHeader.newBuilder().setRevision(20)).build());
+            first.onError(Status.UNAVAILABLE.withDescription("connection lost").asRuntimeException());
+
+            verify(requestStreamObserverMock, timeout(5000).times(2)).onNext(argThat(hasCreateKey(KEY)));
+            responseObserverRef.get().onError(Status.UNKNOWN.withDescription("channel closed")
+                .withCause(new ClosedChannelException()).asRuntimeException());
+
+            verify(requestStreamObserverMock, timeout(5000).times(3)).onNext(argThat(hasCreateKey(KEY)));
+            var resumed = responseObserverRef.get();
+            resumed.onNext(createWatchResponse(2));
+            resumed.onNext(WatchResponse.newBuilder().setWatchId(2)
+                .addEvents(Event.newBuilder().setType(EventType.PUT)
+                    .setKv(io.etcd.jetcd.api.KeyValue.newBuilder().setModRevision(21)))
+                .build());
+
+            assertThat(watcher.isClosed()).isFalse();
+            assertThat(received.get().getEvents().get(0).getKeyValue().getModRevision()).isEqualTo(21);
+        } finally {
+            connection.close();
+        }
+    }
+
+    @Test
+    public void unknownServerErrorWithTheSameDescriptionClosesTheWatch() {
+        try (Watch.Watcher watcher = watchClient.watch(KEY, Watch.listener(TestUtil::noOpWatchResponseConsumer))) {
+            responseObserverRef.get().onError(Status.UNKNOWN.withDescription("channel closed").asRuntimeException());
+            assertThat(watcher.isClosed()).isTrue();
         }
     }
 

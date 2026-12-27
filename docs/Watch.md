@@ -3,6 +3,9 @@
 Use `Watch` to observe changes to a key or range and close the watcher when it
 is no longer needed. Jetcd attempts to resume the same watch after a retryable
 transport error, so an `onError` callback can be followed by more events.
+If a connection closes during a reconnect, gRPC can report `UNKNOWN` with a
+local `ClosedChannelException`. Jetcd retries that disconnect. A server error
+with the same status and message alone still closes the watcher.
 
 With `WatchOption.builder().withRequireLeader(true)`, an etcd `no leader`
 response closes the watcher. To restart after quorum returns, create a new
