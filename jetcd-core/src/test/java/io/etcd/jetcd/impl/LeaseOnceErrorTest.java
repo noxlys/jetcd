@@ -63,7 +63,8 @@ public class LeaseOnceErrorTest {
     // https://github.com/etcd-io/jetcd/issues/1254
     @Test
     public void testKeepAliveError() throws Exception {
-        final long leaseID = leaseClient.grant(TTL).get(1, TimeUnit.SECONDS).getID();
+        // Let the test timeout cover the initial connection and grant.
+        final long leaseID = leaseClient.grant(TTL).get().getID();
 
         LeaseKeepAliveResponse ka1 = leaseClient.keepAliveOnce(leaseID).get(1, TimeUnit.SECONDS);
         assertThat(ka1.getTTL()).isNotZero();
