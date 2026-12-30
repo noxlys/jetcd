@@ -197,9 +197,15 @@ public class LockTest {
     }
 
     @Test
-    public void cancelWaitingLockWithAuth() throws Exception {
-        TestUtil.withAuthenticatedClient(namespace,
-            client -> assertWaiterRemoved(client, waiting -> assertThat(waiting.cancel(false)).isTrue()));
+    public void stopWaitingLockWithAuthReleasesTheWaiter() throws Exception {
+        TestUtil.withAuthenticatedClient(namespace, client -> {
+            assertWaiterRemoved(client, waiting -> assertThat(waiting.cancel(false)).isTrue());
+            assertWaiterRemoved(client, waiting -> assertThatThrownBy(
+                () -> waiting.orTimeout(0, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class));
+            assertWaiterRemoved(client, waiting -> assertThat(waiting.completeOnTimeout(null, 0, TimeUnit.SECONDS))
+                .succeedsWithin(5, TimeUnit.SECONDS).isNull());
+        });
     }
 
     private void assertWaiterRemoved(boolean useNamespace, Consumer<CompletableFuture<LockResponse>> stopWaiting)
